@@ -1,0 +1,39 @@
+# Noir build artifacts
+noir-circuit/target/
+noir-circuit/proofs/
+noir-circuit/contract/
+
+# Rust/Cargo
+soroban-verifier/target/
+**/*.rs.bk
+Cargo.lock
+
+# Generated files
+proof_data.json
+contract_id.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# Environment
+.env
+.env.local
+
+# Logs
+*.log

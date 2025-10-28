@@ -1,0 +1,6 @@
+# Private witness inputs (keep secret)
+x = "3"
+y = "7"
+
+# Public inputs
+expected_sum = "10"

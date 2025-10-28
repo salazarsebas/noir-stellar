@@ -1,0 +1,37 @@
+[package]
+name = "noir-verifier"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soroban-sdk = "22.0.0"
+
+# BN254 curve operations - ark-bn254 is the standard for BN254
+# Note: ark-bn254 may not be directly compatible with Soroban's wasm32-unknown-unknown target
+# We'll need to use no_std compatible alternatives
+ark-bn254 = { version = "0.4.0", default-features = false, features = [] }
+ark-ec = { version = "0.4.0", default-features = false }
+ark-ff = { version = "0.4.0", default-features = false }
+
+# For serialization
+ark-serialize = { version = "0.4.0", default-features = false }
+
+[dev-dependencies]
+soroban-sdk = { version = "22.0.0", features = ["testutils"] }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[profile.release-with-logs]
+inherits = "release"
+debug-assertions = true
