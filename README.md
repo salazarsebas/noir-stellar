@@ -51,6 +51,11 @@ stellar keys ls
 - Stellar CLI: 23.1.4
 - Rust: 1.89.0
 
+**Package of scripts to be executed:**
+```
+./scripts/build_noir.sh && python3 scripts/extract_proof_data.py && ./scripts/verify_proof.sh
+```
+
 ## Project Structure
 
 ```
