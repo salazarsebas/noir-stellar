@@ -1,0 +1,353 @@
+name: Test Noir ZK Proofs on Stellar
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+env:
+  RUST_VERSION: "1.89.0"
+  NOIR_VERSION: "1.0.0-beta.11"
+  BB_VERSION: "0.87.0"
+  SOROBAN_VERSION: "22.6.0"
+
+jobs:
+  test-noir-circuit:
+    name: Test Noir Circuit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Cache Noir installation
+        id: cache-noir
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.nargo
+            ~/.bb
+          key: ${{ runner.os }}-noir-${{ env.NOIR_VERSION }}-bb-${{ env.BB_VERSION }}
+
+      - name: Install Noir
+        if: steps.cache-noir.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://raw.githubusercontent.com/noir-lang/noirup/main/install | bash
+          echo "$HOME/.nargo/bin" >> $GITHUB_PATH
+          source $HOME/.bashrc || true
+          noirup -v ${{ env.NOIR_VERSION }}
+
+      - name: Install Barretenberg
+        if: steps.cache-noir.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://raw.githubusercontent.com/AztecProtocol/aztec-packages/master/barretenberg/cpp/installation/install | bash
+          echo "$HOME/.bb" >> $GITHUB_PATH
+
+      - name: Verify Noir installation
+        run: |
+          export PATH="$HOME/.nargo/bin:$HOME/.bb:$PATH"
+          nargo --version
+          bb --version
+
+      - name: Check Noir circuit syntax
+        working-directory: noir-circuit
+        run: |
+          export PATH="$HOME/.nargo/bin:$PATH"
+          nargo check
+
+      - name: Compile Noir circuit
+        working-directory: noir-circuit
+        run: |
+          export PATH="$HOME/.nargo/bin:$PATH"
+          nargo compile
+          ls -lh target/private_sum.json
+
+      - name: Generate witness
+        working-directory: noir-circuit
+        run: |
+          export PATH="$HOME/.nargo/bin:$PATH"
+          nargo execute
+          ls -lh target/private_sum.gz
+
+      - name: Generate proof with Barretenberg
+        working-directory: noir-circuit
+        run: |
+          export PATH="$HOME/.bb:$PATH"
+          bb prove -b target/private_sum.json -w target/private_sum.gz -o target/proof
+          ls -lh target/proof/proof
+          # Verify proof size is reasonable (should be ~14KB)
+          PROOF_SIZE=$(stat -f%z target/proof/proof 2>/dev/null || stat -c%s target/proof/proof)
+          echo "Proof size: $PROOF_SIZE bytes"
+          if [ $PROOF_SIZE -lt 10000 ] || [ $PROOF_SIZE -gt 20000 ]; then
+            echo "Error: Proof size $PROOF_SIZE is outside expected range (10KB-20KB)"
+            exit 1
+          fi
+
+      - name: Generate verification key
+        working-directory: noir-circuit
+        run: |
+          export PATH="$HOME/.bb:$PATH"
+          bb write_vk -b target/private_sum.json -o target/vk
+          ls -lh target/vk/vk
+
+      - name: Verify proof locally
+        working-directory: noir-circuit
+        run: |
+          export PATH="$HOME/.bb:$PATH"
+          cp target/proof/public_inputs target/public_inputs
+          bb verify -k target/vk/vk -p target/proof/proof
+          echo "✅ Proof verified successfully"
+
+      - name: Test proof extraction script
+        run: |
+          python3 scripts/extract_proof_data.py
+          ls -lh proof_data.json
+          # Verify proof_data.json contains required fields
+          python3 -c "
+import json
+with open('proof_data.json', 'r') as f:
+    data = json.load(f)
+    assert 'proof_hex' in data, 'Missing proof_hex'
+    assert 'proof_length' in data, 'Missing proof_length'
+    assert 'public_inputs' in data, 'Missing public_inputs'
+    assert data['proof_length'] > 10000, 'Proof too small'
+    assert data['public_inputs'] == ['10'], 'Wrong public inputs'
+    print('✅ Proof data validation passed')
+"
+
+      - name: Upload Noir artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: noir-artifacts
+          path: |
+            noir-circuit/target/private_sum.json
+            noir-circuit/target/proof/proof
+            noir-circuit/target/vk/vk
+            proof_data.json
+          retention-days: 7
+
+  test-soroban-contract:
+    name: Test Soroban Contract
+    runs-on: ubuntu-latest
+    needs: test-noir-circuit
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: ${{ env.RUST_VERSION }}
+          target: wasm32-unknown-unknown
+          override: true
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            soroban-verifier/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Soroban CLI
+        run: |
+          cargo install --locked soroban-cli --version ${{ env.SOROBAN_VERSION }} --features opt || true
+          soroban --version
+
+      - name: Check Rust formatting
+        working-directory: soroban-verifier
+        run: cargo fmt -- --check
+
+      - name: Run Clippy
+        working-directory: soroban-verifier
+        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings || true
+
+      - name: Build Soroban contract
+        working-directory: soroban-verifier
+        run: |
+          cargo build --target wasm32-unknown-unknown --release
+          ls -lh target/wasm32-unknown-unknown/release/noir_verifier.wasm
+          # Check WASM size
+          WASM_SIZE=$(stat -f%z target/wasm32-unknown-unknown/release/noir_verifier.wasm 2>/dev/null || stat -c%s target/wasm32-unknown-unknown/release/noir_verifier.wasm)
+          echo "WASM size: $WASM_SIZE bytes"
+          if [ $WASM_SIZE -gt 100000 ]; then
+            echo "Warning: WASM size $WASM_SIZE exceeds 100KB"
+          fi
+
+      - name: Run Rust unit tests
+        working-directory: soroban-verifier
+        run: cargo test --lib
+
+      - name: Optimize WASM (if wasm-opt available)
+        working-directory: soroban-verifier
+        run: |
+          # Install binaryen for wasm-opt
+          sudo apt-get update && sudo apt-get install -y binaryen || true
+          if command -v wasm-opt &> /dev/null; then
+            wasm-opt -Oz target/wasm32-unknown-unknown/release/noir_verifier.wasm \
+              -o target/wasm32-unknown-unknown/release/noir_verifier_optimized.wasm
+            ls -lh target/wasm32-unknown-unknown/release/noir_verifier_optimized.wasm
+            OPTIMIZED_SIZE=$(stat -f%z target/wasm32-unknown-unknown/release/noir_verifier_optimized.wasm 2>/dev/null || stat -c%s target/wasm32-unknown-unknown/release/noir_verifier_optimized.wasm)
+            echo "Optimized WASM size: $OPTIMIZED_SIZE bytes"
+            echo "✅ WASM optimization completed"
+          else
+            echo "⚠️  wasm-opt not available, skipping optimization"
+          fi
+
+      - name: Generate Soroban contract bindings
+        working-directory: soroban-verifier
+        run: |
+          soroban contract bindings typescript \
+            --wasm target/wasm32-unknown-unknown/release/noir_verifier.wasm \
+            --output-dir bindings || echo "Bindings generation skipped"
+
+      - name: Upload Soroban artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: soroban-artifacts
+          path: |
+            soroban-verifier/target/wasm32-unknown-unknown/release/noir_verifier.wasm
+            soroban-verifier/target/wasm32-unknown-unknown/release/noir_verifier_optimized.wasm
+          retention-days: 7
+
+  integration-test:
+    name: Integration Test
+    runs-on: ubuntu-latest
+    needs: [test-noir-circuit, test-soroban-contract]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: ${{ env.RUST_VERSION }}
+          target: wasm32-unknown-unknown
+
+      - name: Install Noir and Barretenberg
+        run: |
+          curl -L https://raw.githubusercontent.com/noir-lang/noirup/main/install | bash
+          echo "$HOME/.nargo/bin" >> $GITHUB_PATH
+          source $HOME/.bashrc || true
+          noirup -v ${{ env.NOIR_VERSION }}
+          curl -L https://raw.githubusercontent.com/AztecProtocol/aztec-packages/master/barretenberg/cpp/installation/install | bash
+          echo "$HOME/.bb" >> $GITHUB_PATH
+
+      - name: Run complete build script
+        run: |
+          export PATH="$HOME/.nargo/bin:$HOME/.bb:$PATH"
+          chmod +x scripts/build_noir.sh
+          ./scripts/build_noir.sh
+
+      - name: Run proof extraction
+        run: python3 scripts/extract_proof_data.py
+
+      - name: Run Soroban build script
+        run: |
+          chmod +x scripts/build_soroban.sh
+          ./scripts/build_soroban.sh
+
+      - name: Verify end-to-end workflow
+        run: |
+          echo "✅ Checking all generated files exist..."
+          test -f noir-circuit/target/private_sum.json || exit 1
+          test -f noir-circuit/target/proof/proof || exit 1
+          test -f noir-circuit/target/vk/vk || exit 1
+          test -f proof_data.json || exit 1
+          test -f soroban-verifier/target/wasm32-unknown-unknown/release/noir_verifier.wasm || exit 1
+          echo "✅ All files generated successfully"
+
+          # Print summary
+          echo ""
+          echo "======================================"
+          echo "Integration Test Summary"
+          echo "======================================"
+          echo "Circuit: $(ls -lh noir-circuit/target/private_sum.json | awk '{print $5}')"
+          echo "Proof: $(ls -lh noir-circuit/target/proof/proof | awk '{print $5}')"
+          echo "VK: $(ls -lh noir-circuit/target/vk/vk | awk '{print $5}')"
+          echo "Contract: $(ls -lh soroban-verifier/target/wasm32-unknown-unknown/release/noir_verifier.wasm | awk '{print $5}')"
+          echo "======================================"
+          echo "✅ Integration test passed"
+
+  test-contract-interface:
+    name: Test Contract Interface
+    runs-on: ubuntu-latest
+    needs: test-soroban-contract
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download Soroban artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: soroban-artifacts
+          path: soroban-verifier/target/wasm32-unknown-unknown/release/
+
+      - name: Install Soroban CLI
+        run: |
+          cargo install --locked soroban-cli --version ${{ env.SOROBAN_VERSION }} --features opt
+          soroban --version
+
+      - name: Inspect contract
+        run: |
+          cd soroban-verifier
+          soroban contract inspect --wasm target/wasm32-unknown-unknown/release/noir_verifier.wasm
+
+      - name: Verify contract functions
+        run: |
+          cd soroban-verifier
+          # Extract function names from contract
+          FUNCTIONS=$(soroban contract inspect --wasm target/wasm32-unknown-unknown/release/noir_verifier.wasm | grep "fn " || true)
+          echo "Contract functions:"
+          echo "$FUNCTIONS"
+
+          # Verify required functions exist
+          echo "$FUNCTIONS" | grep -q "initialize" || (echo "❌ Missing initialize function" && exit 1)
+          echo "$FUNCTIONS" | grep -q "verify_proof" || (echo "❌ Missing verify_proof function" && exit 1)
+          echo "$FUNCTIONS" | grep -q "get_vk" || (echo "❌ Missing get_vk function" && exit 1)
+          echo "$FUNCTIONS" | grep -q "store_verified_proof" || (echo "❌ Missing store_verified_proof function" && exit 1)
+          echo "$FUNCTIONS" | grep -q "is_proof_verified" || (echo "❌ Missing is_proof_verified function" && exit 1)
+
+          echo "✅ All required contract functions present"
+
+  summary:
+    name: Test Summary
+    runs-on: ubuntu-latest
+    needs: [test-noir-circuit, test-soroban-contract, integration-test, test-contract-interface]
+    if: always()
+
+    steps:
+      - name: Check test results
+        run: |
+          echo "======================================"
+          echo "Test Suite Summary"
+          echo "======================================"
+          echo "Noir Circuit Tests: ${{ needs.test-noir-circuit.result }}"
+          echo "Soroban Contract Tests: ${{ needs.test-soroban-contract.result }}"
+          echo "Integration Tests: ${{ needs.integration-test.result }}"
+          echo "Contract Interface Tests: ${{ needs.test-contract-interface.result }}"
+          echo "======================================"
+
+          if [ "${{ needs.test-noir-circuit.result }}" == "success" ] && \
+             [ "${{ needs.test-soroban-contract.result }}" == "success" ] && \
+             [ "${{ needs.integration-test.result }}" == "success" ] && \
+             [ "${{ needs.test-contract-interface.result }}" == "success" ]; then
+            echo "✅ All tests passed!"
+            exit 0
+          else
+            echo "❌ Some tests failed"
+            exit 1
+          fi
